@@ -13,7 +13,12 @@ if not os.path.exists(_version_file):
     raise FileNotFoundError(f"No version.json in {REPO_DIR}. This repository is used as code/ inside a checkout of IFC4.x-development, see README.md.")
 version_dict = json.load(open(_version_file, encoding='utf-8'))
 version_tuple = version_dict['version']
-status = version_dict['status']
+# A build may override the status: the preview of ifc4.4-main is built from the same
+# commit as its DEV site, with VERSION_STATUS=PREVIEW; its merge tool needs a clean
+# tree, so the preview does not edit version.json.
+status = os.environ.get('VERSION_STATUS') or version_dict['status']
+if status not in version_dict['@status-options']:
+    raise ValueError(f"Status {status!r} is not one of {', '.join(version_dict['@status-options'])} ({_version_file})")
 status_number = list(version_dict['@status-options'].keys()).index(status)
 status_message = version_dict['@status-options'][status]
 # repo and branch for the GitHub links; CI sets REPO_BRANCH, locally ifcX.Y-main

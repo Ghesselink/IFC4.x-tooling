@@ -411,7 +411,7 @@ git clone -b ifc4.3-main https://github.com/buildingSMART/IFC4.x-development
 git clone https://github.com/buildingSMART/IFC4.x-tooling IFC4.x-development/code
 ```
 
-`version.json` in the root of that checkout says which version is built. The sequence of steps is in `.github/workflows/ci.yml` here, which builds every change to the tooling, and in `publish-output.yml` in IFC4.x-development, which publishes.
+`version.json` in the root of that checkout says which version is built, and its status (the preview of IFC 4.4 is built with `VERSION_STATUS=PREVIEW` instead). The sequence of steps is in `.github/workflows/ci.yml` here, which builds every change to the tooling, and in `publish-output.yml` in IFC4.x-development, which publishes.
 
 The site build reads two more checkouts, set up in `ci.yml`: the sample models in `examples/` next to the checkout of IFC4.x-development (without them Annex E has no example pages), and the translations: a checkout of [IFC-translations](https://github.com/buildingSMART/IFC-translations) (branch `translations`) in `translations/` next to it, or wherever `TRANSLATIONS_SRC_DIR` points.
 
