@@ -30,10 +30,19 @@ SELECTABLE_PR_STATES = {"OPEN", "MERGED", "CLOSED"}
 LIST_PR_STATES = {"all", "open", "merged", "closed"}
 BRACKETED_CODE_RE = re.compile(r"\[([A-Za-z]+[0-9]+)\]")
 LOOSE_CODE_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]+[0-9]+)(?![A-Za-z0-9])")
+# Since the tooling split, code/ of a content checkout is a checkout of IFC4.x-tooling
+# and not part of the content. A PR that still changes it is either refused (fail) or
+# replayed without those changes (drop); a change to the code has to be a tooling PR.
+TOOLING_PATH = "code"
+TOOLING_CHANGES = ("fail", "drop")
 
 
 class WorkflowError(RuntimeError):
     """Raised for an actionable PR workflow error."""
+
+
+class ToolingChangesError(WorkflowError):
+    """Raised for a PR that changes code/ when such changes are refused."""
 
 
 @dataclass(frozen=True)
@@ -93,6 +102,7 @@ class MergeState:
     include_drafts: bool = False
     remaining_selectors: list[str] | None = None
     labels: list[str] | None = None
+    tooling_changes: str = "fail"
 
 
 def _run(
@@ -102,11 +112,13 @@ def _run(
     check: bool = True,
     capture: bool = True,
     env: dict[str, str] | None = None,
+    input: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     process = subprocess.run(
         list(args),
         cwd=repo_root,
         env=env,
+        input=input,
         text=True,
         stdout=subprocess.PIPE if capture else None,
         stderr=subprocess.PIPE if capture else None,
@@ -124,6 +136,7 @@ def _git(
     check: bool = True,
     capture: bool = True,
     env: dict[str, str] | None = None,
+    input: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     return _run(
         ["git", *args],
@@ -131,6 +144,7 @@ def _git(
         check=check,
         capture=capture,
         env=env,
+        input=input,
     )
 
 
@@ -505,8 +519,14 @@ def _commit_message(pr: PullRequest) -> str:
     return f"Merge pull request #{pr.number} from {source}\n\n{pr.title}"
 
 
-def _replay_source_oid(repo_root: Path, pr: PullRequest, fetched_oid: str) -> str:
-    """Represent only the PR delta, with an isolated base tree as its parent."""
+def _annotate(level: str, message: str) -> None:
+    """A message that GitHub Actions also shows in the summary of the run."""
+    prefix = f"::{level}::" if os.environ.get("GITHUB_ACTIONS") == "true" else f"{level}: "
+    print(prefix + message, file=sys.stderr)
+
+
+def _replay_base(repo_root: Path, pr: PullRequest, fetched_oid: str) -> str:
+    """The commit the PR's own changes start from."""
     if not pr.base_oid:
         raise WorkflowError(f"PR #{pr.number} has no base commit")
     base_tip = pr.base_oid
@@ -517,13 +537,75 @@ def _replay_source_oid(repo_root: Path, pr: PullRequest, fetched_oid: str) -> st
     bases = _git(repo_root, "merge-base", "--all", base_tip, fetched_oid).stdout.split()
     if len(bases) != 1:
         raise WorkflowError(f"PR #{pr.number} does not have a unique merge base")
-    base_oid = bases[0]
+    return bases[0]
+
+
+def tooling_changes(repo_root: Path, base_oid: str, head_oid: str) -> list[str]:
+    """The files under code/ that the PR changes."""
+    return _git(
+        repo_root, "diff", "--name-only", "--no-renames", base_oid, head_oid, "--", TOOLING_PATH
+    ).stdout.splitlines()
+
+
+def _without_tooling_changes(repo_root: Path, tree: str, base_oid: str) -> str:
+    """The tree with code/ as it is in the base, so the PR's changes there are not replayed."""
+    entries = [
+        entry
+        for entry in _git(repo_root, "ls-tree", "-z", tree).stdout.split("\0")
+        if entry and entry.split("\t", 1)[1] != TOOLING_PATH
+    ]
+    base_entry = _git(repo_root, "ls-tree", "-z", base_oid, "--", TOOLING_PATH).stdout.strip("\0")
+    if base_entry:
+        entries.append(base_entry)
+    return _git(repo_root, "mktree", "-z", input="".join(e + "\0" for e in entries)).stdout.strip()
+
+
+def _replay_source_oid(
+    repo_root: Path, pr: PullRequest, fetched_oid: str, tooling: str = "fail"
+) -> str:
+    """Represent only the PR delta, with an isolated base tree as its parent."""
+    base_oid = _replay_base(repo_root, pr, fetched_oid)
     base_tree = _git(repo_root, "rev-parse", f"{base_oid}^{{tree}}").stdout.strip()
     base = _git(repo_root, "commit-tree", base_tree, "-m", "IFC PR replay base").stdout.strip()
     tree = _git(repo_root, "rev-parse", f"{fetched_oid}^{{tree}}").stdout.strip()
+    changed = tooling_changes(repo_root, base_oid, fetched_oid)
+    if changed and tooling == "drop":
+        print(f"PR #{pr.number}: replayed without its changes to {TOOLING_PATH}/: {', '.join(changed)}")
+        tree = _without_tooling_changes(repo_root, tree, base_oid)
+    elif changed:
+        raise ToolingChangesError(
+            f"PR #{pr.number} changes {TOOLING_PATH}/ ({', '.join(changed)}), which belongs to "
+            "IFC4.x-tooling; make that change a tooling PR and drop it from this PR"
+        )
     return _git(
         repo_root, "commit-tree", tree, "-p", base, "-m", _commit_message(pr)
     ).stdout.strip()
+
+
+def check_tooling_changes(
+    repo_root: Path, remote: str, pull_requests: Sequence[PullRequest]
+) -> dict[int, list[str]]:
+    """Fetch every PR and list the ones that change code/, before anything is merged."""
+    found: dict[int, list[str]] = {}
+    for pr in pull_requests:
+        pr_ref = f"refs/ifc/pr/{pr.number}"
+        fetched = _git(
+            repo_root, "fetch", "--quiet", "--force", remote, f"+refs/pull/{pr.number}/head:{pr_ref}",
+            check=False,
+        )
+        oids = [oid for oid in (pr.base_oid, pr.merge_oid) if oid]
+        if fetched.returncode or (
+            oids and _git(repo_root, "fetch", "--quiet", "--no-tags", remote, *oids, check=False).returncode
+        ):
+            continue  # the merge reports it
+        fetched_oid = _git(repo_root, "rev-parse", pr_ref).stdout.strip()
+        try:
+            changed = tooling_changes(repo_root, _replay_base(repo_root, pr, fetched_oid), fetched_oid)
+        except WorkflowError:
+            continue  # the merge reports it
+        if changed:
+            found[pr.number] = changed
+    return found
 
 
 def _merge_replay(repo_root: Path, replay_oid: str) -> subprocess.CompletedProcess[str]:
@@ -548,7 +630,7 @@ def _merge_replay(repo_root: Path, replay_oid: str) -> subprocess.CompletedProce
 
 
 def _fetch_pull_request(
-    repo_root: Path, remote: str, repository: str, pr: PullRequest
+    repo_root: Path, remote: str, repository: str, pr: PullRequest, tooling: str = "fail"
 ) -> tuple[str, PullRequest, str, str]:
     pr_ref = f"refs/ifc/pr/{pr.number}"
     _git(
@@ -571,7 +653,7 @@ def _fetch_pull_request(
     _git(repo_root, "fetch", "--no-tags", remote, current_pr.base_oid, capture=False)
     if current_pr.state == "MERGED" and current_pr.merge_oid:
         _git(repo_root, "fetch", "--no-tags", remote, current_pr.merge_oid, capture=False)
-    replay_oid = _replay_source_oid(repo_root, current_pr, fetched_oid)
+    replay_oid = _replay_source_oid(repo_root, current_pr, fetched_oid, tooling)
     return pr_ref, current_pr, fetched_oid, replay_oid
 
 
@@ -834,6 +916,7 @@ def start_pr_merge(
     auto: bool = False,
     stop_on_failure: bool = False,
     summary: list[dict[str, Any]] | None = None,
+    tooling: str = "fail",
 ) -> int:
     _require_clean_start(repo_root, auto=auto)
     remote = _remote_name(repo_root, remote_name)
@@ -852,10 +935,10 @@ def start_pr_merge(
     pr = select_pull_request(pull_requests, selector)
     try:
         pr_ref, pr, fetched_oid, replay_oid = _fetch_pull_request(
-            repo_root, remote, repository, pr
+            repo_root, remote, repository, pr, tooling
         )
     except WorkflowError as exc:
-        if auto:
+        if auto and not isinstance(exc, ToolingChangesError):
             reason = str(exc)
             if stop_on_failure:
                 return _stop_pr_without_merge(pr, summary, reason)
@@ -880,6 +963,7 @@ def start_pr_merge(
         include_drafts=include_drafts,
         remaining_selectors=list(remaining_selectors),
         labels=list(labels) if labels else None,
+        tooling_changes=tooling,
     )
     _write_state(repo_root, state)
     process = _merge_replay(repo_root, replay_oid)
@@ -933,6 +1017,7 @@ def start_pr_merges(
     auto: bool = False,
     stop_on_failure: bool = False,
     summary: list[dict[str, Any]] | None = None,
+    tooling: str = "fail",
 ) -> int:
     if not selectors:
         raise WorkflowError("provide at least one PR number, branch, or title token")
@@ -948,6 +1033,7 @@ def start_pr_merges(
             auto=auto,
             stop_on_failure=stop_on_failure,
             summary=summary,
+            tooling=tooling,
         )
         if result:
             return result
@@ -989,6 +1075,7 @@ def continue_pr_merge(
         auto=auto,
         stop_on_failure=stop_on_failure,
         summary=summary,
+        tooling=state.tooling_changes,
     )
 
 
@@ -1007,7 +1094,7 @@ def install_command(repo_root: Path, remote: str | None) -> int:
     xmi_merge.install_driver(repo_root, Path(xmi_merge.__file__).resolve())
     command = " ".join(
         [
-            shlex.quote(str(Path(sys.executable).resolve())),
+            shlex.quote(str(Path(sys.executable).absolute())),  # not resolve(): keeps a virtualenv
             shlex.quote(str(Path(__file__).resolve())),
         ]
     )
@@ -1086,6 +1173,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="Write attempted, merged, and skipped PR details to this JSON file",
     )
+    merge_parser.add_argument(
+        "--tooling-changes",
+        choices=TOOLING_CHANGES,
+        default="fail",
+        help=f"A PR that changes {TOOLING_PATH}/ (IFC4.x-tooling): fail stops before anything is "
+        "merged and lists such PRs (default); drop replays them without those changes",
+    )
     action = merge_parser.add_mutually_exclusive_group()
     action.add_argument("--continue", dest="continue_merge", action="store_true")
     action.add_argument("--abort", action="store_true")
@@ -1159,6 +1253,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if args.summary_json:
                     _write_summary(args.summary_json, summary or [])
                 return 0
+            offenders = check_tooling_changes(repo_root, remote, pull_requests)
+            for pr in pull_requests:
+                if pr.number in offenders:
+                    files = ", ".join(offenders[pr.number])
+                    if args.tooling_changes == "drop":
+                        _annotate("warning", f"PR #{pr.number} {pr.title}: merged without its changes to {TOOLING_PATH}/: {files}")
+                    else:
+                        _annotate("error", f"PR #{pr.number} {pr.title} changes {TOOLING_PATH}/: {files}")
+            if offenders and args.tooling_changes == "fail":
+                raise ToolingChangesError(
+                    f"{len(offenders)} PR(s) change {TOOLING_PATH}/, which belongs to IFC4.x-tooling "
+                    "since the tooling split; nothing was merged. Make such a change a tooling PR "
+                    "and drop it from the content PR, or pass --tooling-changes drop"
+                )
             print("Merging open, merged, and closed pull requests in code order:")
             for pr in pull_requests:
                 code = pull_request_code(pr) or "<no-code>"
@@ -1173,6 +1281,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 auto=args.auto,
                 stop_on_failure=args.stop_on_failure,
                 summary=summary,
+                tooling=args.tooling_changes,
             )
             if args.summary_json:
                 _write_summary(args.summary_json, summary or [])
@@ -1189,6 +1298,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             auto=args.auto,
             stop_on_failure=args.stop_on_failure,
             summary=summary,
+            tooling=args.tooling_changes,
         )
         if args.summary_json:
             _write_summary(args.summary_json, summary or [])

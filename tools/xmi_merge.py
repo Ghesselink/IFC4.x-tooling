@@ -28,6 +28,10 @@ from typing import Sequence
 from xml.parsers import expat
 
 XMI_ID = "xmi:id"
+# This repository (IFC4.x-tooling), with the generators that validate a merge. The
+# merge itself happens in a checkout of IFC4.x-development, the content repository.
+TOOLING_DIR = Path(__file__).resolve().parents[1]
+UML_ATTRIBUTE = "schemas/*.uml merge=ifc-xmi"
 
 
 class MergeConflict(RuntimeError):
@@ -882,6 +886,10 @@ def validate_uml_files(repo_root: Path) -> list[str]:
 
 
 def run_generator(repo_root: Path) -> tuple[int, str]:
+    # The generators are in this repository, which need not be checked out as code/
+    # of the content: the preview runs the merge before the tooling is put there.
+    env = os.environ.copy()
+    env["REPO_DIR"] = str(repo_root)
     with tempfile.TemporaryDirectory(prefix="ifc-xmi-merge-") as temp_dir:
         output_path = Path(temp_dir) / "IFC.exp"
         process = subprocess.run(
@@ -889,11 +897,12 @@ def run_generator(repo_root: Path) -> tuple[int, str]:
                 sys.executable,
                 "-m",
                 "generators.express",
-                "../schemas/ifc4x3_add2.uml",
+                str(repo_root / "schemas" / "ifc4x3_add2.uml"),
                 "--output",
                 str(output_path),
             ],
-            cwd=repo_root / "code",
+            cwd=TOOLING_DIR,
+            env=env,
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -912,13 +921,17 @@ def _repo_root() -> Path:
     )
     if process.returncode:
         raise RuntimeError(process.stderr.strip() or "not inside a Git repository")
-    return Path(process.stdout.strip()).resolve()
+    root = Path(process.stdout.strip()).resolve()
+    if not (root / "schemas").is_dir():
+        # e.g. run inside code/, which is a checkout of IFC4.x-tooling of its own
+        raise RuntimeError(f"{root} has no schemas/; run this in a checkout of IFC4.x-development")
+    return root
 
 
 def _driver_command(script_path: Path) -> str:
     return " ".join(
         [
-            shlex.quote(str(Path(sys.executable).resolve())),
+            shlex.quote(str(Path(sys.executable).absolute())),  # not resolve(): keeps a virtualenv
             shlex.quote(str(script_path.resolve())),
             "driver",
             '"%O"',
@@ -941,6 +954,21 @@ def install_driver(repo_root: Path, script_path: Path) -> None:
         cwd=repo_root,
         check=True,
     )
+    # The driver applies to the UML files through the repository's own attributes
+    # file, so the content repository needs no .gitattributes for it.
+    attributes = Path(
+        subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-path", "info/attributes"],
+            cwd=repo_root,
+            text=True,
+            stdout=subprocess.PIPE,
+            check=True,
+        ).stdout.strip()
+    )
+    lines = attributes.read_text(encoding="utf-8").splitlines() if attributes.exists() else []
+    if UML_ATTRIBUTE not in lines:
+        attributes.parent.mkdir(parents=True, exist_ok=True)
+        attributes.write_text("\n".join(lines + [UML_ATTRIBUTE]) + "\n", encoding="utf-8")
     print("Installed local Git merge driver 'ifc-xmi'.")
 
 

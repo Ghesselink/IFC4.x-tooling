@@ -3,6 +3,11 @@
 `xmi_merge.py` provides a conservative structural merge driver for the UML/XMI
 files in `schemas/`.
 
+The tools run in a checkout of IFC4.x-development (the content) and validate a
+merge with the generators of this repository, wherever it is checked out: as
+`code/` of the content checkout (the commands below), or next to it, as the
+preview build does (`python ../tooling/tools/git_ifc.py install`).
+
 ## Installation
 
 Install the structural merge driver and the `git ifc` recurring command:
@@ -22,7 +27,8 @@ The installation creates:
 
 - A local `merge.ifc-xmi` Git merge driver.
 - A local `git ifc` alias pointing at `git_ifc.py`.
-- The tracked `.gitattributes` association for `schemas/*.uml`.
+- The association of `schemas/*.uml` with that driver, in `.git/info/attributes`
+  (so the content repository needs no `.gitattributes` for it).
 
 ## Pull-request workflow
 
@@ -62,7 +68,11 @@ It does not push the resulting commit.
 The replay uses the PR's own base branch, rather than the common ancestor
 between preview and the PR. Changes inherited from the base branch are therefore
 excluded, while edits made by the PR (including conflict resolutions) are retained.
-There is no file-extension filter: a PR's own code changes are replayed too.
+There is no file-extension filter, with one exception: `code/`, which is a
+checkout of this repository and not content. By default a PR that changes
+`code/` stops the command before anything is merged; with `--all-prs` every
+such PR is listed first. `--tooling-changes drop` replays those PRs without
+their changes to `code/`. A code change belongs in a PR to IFC4.x-tooling.
 
 The local merge has the existing branch tip as its first parent and a synthetic
 PR snapshot as its second parent. The snapshot has an isolated base-tree parent,
