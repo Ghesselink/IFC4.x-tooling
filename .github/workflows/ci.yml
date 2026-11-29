@@ -29,7 +29,7 @@ jobs:
       fail-fast: false
       matrix:
         # the branches of IFC4.x-development that are built with this repository
-        content: [ifc4.3-main]
+        content: [ifc4.3-main, ifc4.4-main]
     env:
       REPO_DIR: ${{ github.workspace }}/ifc43
       REPO_BRANCH: ${{ matrix.content }}
@@ -216,7 +216,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        content: [ifc4.3-main]
+        content: [ifc4.3-main, ifc4.4-main]
     env:
       PYTHONHASHSEED: "0"
       PYTHONUNBUFFERED: "1"
@@ -332,9 +332,10 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "$GH_TOKEN" ]; then
-            echo "::warning::No CONTENT_REPO_TOKEN secret. Run 'Publish IFC4.3 Output' in IFC4.x-development by hand to publish with this revision."
+            echo "::warning::No CONTENT_REPO_TOKEN secret. Run 'Publish IFC4.3 Output' in IFC4.x-development by hand, on ifc4.3-main and ifc4.4-main, to publish with this revision."
             exit 0
           fi
-          for ref in ifc4.3-main; do
+          # ifc4.4-main publishes its DEV site and the preview
+          for ref in ifc4.3-main ifc4.4-main; do
             gh workflow run publish-output.yml --repo buildingSMART/IFC4.x-development --ref "$ref"
           done
